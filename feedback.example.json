@@ -1,0 +1,15 @@
+{
+  "ok": true,
+  "url": "http://upload.example/upload",
+  "payload_bytes": 18,
+  "timestamp": "2026-12-08T10:58:38.007685+00:00",
+  "http_status": 201,
+  "response": {
+    "ok": true,
+    "id": "89828be2fecf4006b27c52ab46852e53",
+    "bytes": 18,
+    "content_type": "text/plain",
+    "created_at": "2026-12-08T10:58:38.009021+00:00",
+    "view_path": "/items/89828be2fecf4006b27c52ab46852e53"
+  }
+}
