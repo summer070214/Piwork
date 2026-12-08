@@ -12,9 +12,12 @@ import time
 from urllib.parse import urlsplit
 
 CHUNK = 512
-DEFAULT_URL = "http://132op030099cv.vicp.fun:38313/upload"
+DEFAULT_URL = "http://132op030099cv.vicp.fun:18407/upload"
 DEFAULT_TEXT = "你好，我是树莓派"
 DEFAULT_IMAGE = Path("photo.jpg")
+IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
+WATCH_INTERVAL = 1
+STABLE_SECONDS = 3
 
 
 def notice(message):
@@ -89,24 +92,68 @@ class Modem:
         self.start(command)
         self.expect(time.monotonic() + timeout, b"OK")
 
-    def activate(self, apn):
-        self.start("AT+QIACT?")
-        active = False
-        deadline = time.monotonic() + 10
-        while True:
-            line = self.line(deadline)
-            if line == b"OK":
-                break
-            if line == b"ERROR" or line.startswith(b"+CME ERROR:"):
-                raise RuntimeError(line.decode("ascii", errors="replace"))
-            if re.match(rb"\+QIACT:\s*1,\s*1,", line):
-                active = True
-        if active:
-            notice("PDP 1 已激活，继续使用现有连接")
-        else:
-            notice(f"正在配置 APN {apn} 并激活 PDP 1，最多等待 150 秒")
-            self.command(f'AT+QICSGP=1,1,"{apn}","","",0')
-            self.command("AT+QIACT=1", 150)
+    def configure_pdp(self, apn):
+        self.start(f'AT+QICSGP=1,1,"{apn}","","",0')
+        time.sleep(10)
+        self.expect(time.monotonic() + 1, b"OK")
+
+    def activate(self):
+        for attempt in range(1, 4):
+            notice(f"第 {attempt}/3 次激活 PDP 1")
+            self.start("AT+QIACT=1")
+            time.sleep(5)
+            try:
+                self.expect(time.monotonic() + 1, b"OK")
+            except (RuntimeError, TimeoutError):
+                notice("PDP 激活失败，执行 AT+QIDEACT=1")
+                self.deactivate(3)
+            else:
+                self.start("AT+QIACT?")
+                time.sleep(1)
+                self.expect(time.monotonic() + 1, b"OK")
+                return
+        raise RuntimeError("PDP 连续 3 次激活失败")
+
+    def deactivate(self, delay):
+        self.start("AT+QIDEACT=1")
+        time.sleep(delay)
+        try:
+            self.expect(time.monotonic() + 1, b"OK")
+        except (RuntimeError, TimeoutError) as exc:
+            notice(f"PDP 去激活未确认：{exc}")
+
+    def prepare_connection(self, host, port, apn):
+        for attempt in range(1, 4):
+            notice(f"第 {attempt}/3 轮配网")
+            try:
+                self.configure_pdp(apn)
+                self.activate()
+            except (RuntimeError, TimeoutError) as exc:
+                notice(f"本轮配网失败：{exc}")
+                if attempt == 3:
+                    raise
+                continue
+            try:
+                notice(f"正在连接 {host}:{port}，最多等待 150 秒")
+                self.connect(host, port)
+                return
+            except (RuntimeError, TimeoutError) as exc:
+                notice(f"TCP 建连失败：{exc}")
+                self.start("AT+QICLOSE=0")
+                time.sleep(2)
+                try:
+                    self.expect(time.monotonic() + 1, b"OK")
+                except (RuntimeError, TimeoutError) as close_error:
+                    notice(f"关闭 TCP 未确认：{close_error}")
+                self.deactivate(2)
+                if attempt == 3:
+                    raise
+
+    def close_socket(self):
+        try:
+            self.command("AT+QICLOSE=0", 10)
+        except (OSError, RuntimeError) as exc:
+            notice(f"关闭 TCP 时模块返回：{exc}")
 
     def connect(self, host, port):
         self.start(f'AT+QIOPEN=1,0,"TCP","{host}",{port},0,0')
@@ -205,6 +252,8 @@ def main():
     payload = parser.add_mutually_exclusive_group()
     payload.add_argument("--text")
     payload.add_argument("--image", type=Path)
+    payload.add_argument("--watch", type=Path, metavar="DIR",
+                         help="持续上传目录内新出现或被替换的 JPG、PNG")
     args = parser.parse_args()
 
     url = urlsplit(args.url)
@@ -218,7 +267,13 @@ def main():
         parser.error("请使用 http://域名或IPv4:端口/路径，路径中的中文请先做 URL 编码")
     if not re.fullmatch(r"[A-Za-z0-9._-]+", args.apn):
         parser.error("APN 包含无效字符")
-    if args.text is None and args.image is None:
+    if args.watch is not None:
+        if not args.watch.is_dir():
+            parser.error("--watch 必须是现有目录")
+        if args.feedback is not None:
+            parser.error("监控模式会在 monitored-feedback 中为每次上传生成独立回执")
+        uploads = []
+    elif args.text is None and args.image is None:
         if args.feedback is not None:
             parser.error("指定 --feedback 时请同时指定 --text 或 --image")
         uploads = [
@@ -244,11 +299,71 @@ def main():
 
     uart = args.port or find_port(serial, args.baud, args.verbose)
     credentials = base64.b64encode(("pi:" + password).encode("utf-8")).decode("ascii")
+    if args.watch is not None:
+        def send_image(image, feedback_path):
+            return upload(serial, uart, args, host, url.port or 80, target,
+                          credentials, None, image, feedback_path)
+
+        watch_folder(args.watch, send_image)
+        return 0
+
     success = True
     for message, image, feedback_path in uploads:
         success &= upload(serial, uart, args, host, url.port or 80, target,
                           credentials, message, image, feedback_path)
     return 0 if success else 1
+
+
+def scan_images(directory):
+    images = {}
+    for path in sorted(directory.iterdir()):
+        if path.suffix.lower() not in IMAGE_TYPES or path.is_symlink():
+            continue
+        try:
+            stat = path.stat()
+            if path.is_file():
+                images[path] = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        except FileNotFoundError:
+            continue
+    return images
+
+
+def watch_folder(directory, send_image):
+    feedback_dir = directory / "monitored-feedback"
+    feedback_dir.mkdir(exist_ok=True)
+    handled = scan_images(directory)
+    pending = {}
+    notice(f"正在监控 {directory.resolve()}，启动时已有 {len(handled)} 张图片")
+    notice(f"新图片稳定 {STABLE_SECONDS} 秒后上传。按 Ctrl+C 停止")
+    while True:
+        time.sleep(WATCH_INTERVAL)
+        current = scan_images(directory)
+        handled = {path: signature for path, signature in handled.items() if path in current}
+        pending = {path: entry for path, entry in pending.items() if path in current}
+        now = time.monotonic()
+        for path, signature in current.items():
+            if handled.get(path) == signature:
+                pending.pop(path, None)
+                continue
+            previous, since = pending.get(path, (None, now))
+            if previous != signature:
+                pending[path] = (signature, now)
+                continue
+            if now - since < STABLE_SECONDS or signature[1] == 0:
+                continue
+            try:
+                latest = path.stat()
+            except FileNotFoundError:
+                continue
+            if (latest.st_ino, latest.st_size, latest.st_mtime_ns) != signature:
+                continue
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            feedback_path = feedback_dir / f"{stamp}-{path.name[:80]}.json"
+            notice(f"发现新图片 {path.name}，开始发送")
+            if not send_image(path, feedback_path):
+                notice("本次上传未确认成功，请查看回执。监控将继续等待新图片")
+            handled[path] = signature
+            del pending[path]
 
 
 def upload(serial, uart, args, host, port, target, credentials, message, image, feedback_path):
@@ -269,12 +384,9 @@ def upload(serial, uart, args, host, port, target, credentials, message, image, 
             stage = "检查模组 AT 响应"
             modem.command("AT")
             modem.command("ATE0")
-            stage = "检查和激活 PDP"
-            modem.activate(args.apn)
+            stage = "激活 PDP 和建立 TCP"
+            modem.prepare_connection(host, port, args.apn)
             try:
-                stage = f"建立 TCP 连接 {host}:{port}"
-                notice(stage + "，最多等待 150 秒")
-                modem.connect(host, port)
                 stage = "发送 HTTP 请求"
                 notice("TCP 已连接，开始用 AT+QISEND 发送")
                 headers = (
@@ -302,10 +414,7 @@ def upload(serial, uart, args, host, port, target, credentials, message, image, 
                         feedback["error"] += "，请检查公网转发和 /upload 路径"
             finally:
                 if not modem.in_data_mode:
-                    try:
-                        modem.command("AT+QICLOSE=0", 10)
-                    except (OSError, RuntimeError) as exc:
-                        notice(f"关闭 TCP 时模块返回：{exc}")
+                    modem.close_socket()
                 else:
                     notice("模组可能仍在等待数据。再次上传前，请确认串口已恢复 AT 命令状态")
     except (OSError, RuntimeError, ValueError) as exc:
@@ -322,8 +431,7 @@ def upload(serial, uart, args, host, port, target, credentials, message, image, 
 
 def load_payload(message, image):
     if image:
-        media = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
-        content_type = media.get(image.suffix.lower())
+        content_type = IMAGE_TYPES.get(image.suffix.lower())
         if content_type is None:
             raise ValueError("图片请使用 JPG 或 PNG")
         if image.stat().st_size > 2 * 1024 * 1024:
@@ -342,5 +450,8 @@ def load_payload(message, image):
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except KeyboardInterrupt:
+        notice("已停止")
+        sys.exit(130)
     except (OSError, ValueError, ImportError) as exc:
         sys.exit(f"运行失败：{exc}")
